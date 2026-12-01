@@ -1,0 +1,178 @@
+"""Standalone disposable-emulator diagnostic; no application or private data."""
+import argparse
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import threading
+import time
+
+SERIAL = 'emulator-5554'
+
+
+def adb(*args, timeout=8, data=None):
+    p = subprocess.run(['adb', '-s', SERIAL, *args], input=data, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f'adb {args[0]} exited {p.returncode}')
+    return p.stdout.replace('\r', '')
+
+
+def counters(text):
+    row = next((line.split() for line in text.splitlines() if line.startswith('cpu ')), None)
+    if row is None or len(row) < 9:
+        raise ValueError('missing aggregate CPU counters')
+    values = [int(x) for x in row[1:9]]
+    if any(v < 0 for v in values):
+        raise ValueError('invalid CPU counters')
+    return sum(values), values[3] + values[4]
+
+
+def busy(before, after):
+    total, idle = after[0] - before[0], after[1] - before[1]
+    if total <= 0 or not 0 <= idle <= total:
+        raise ValueError('invalid CPU interval')
+    return (total - idle) / total
+
+
+def network_empty(text):
+    """Strict sampled framework observation, NOT a packet isolation proof."""
+    lines = text.splitlines()
+    if not text.endswith('\n') or '\x00' in text or '\ufffd' in text:
+        return False
+    if re.search(r'(?im)^\s*(Permission Denial|Error dumping|Can.t find service|Exception occurred)', text):
+        return False
+    prefixes = ('NetworkProviders for:', 'Active default network:', 'Current Networks:',
+                'Status for known UIDs:', 'Network Requests:', 'Legacy network activity:')
+    positions = [[i for i, line in enumerate(lines) if line.startswith(p)] for p in prefixes]
+    if any(len(p) != 1 for p in positions):
+        return False
+    indices = [p[0] for p in positions]
+    if indices != sorted(indices) or len(set(indices)) != len(indices):
+        return False
+    _, default, start, end, _, legacy = indices
+    if lines[default].strip() != 'Active default network: none' or any(s.strip() for s in lines[start+1:end]):
+        return False
+    remaining = [s.strip() for s in lines[legacy+1:] if s.strip()]
+    for key, value in [('mDefaultNetwork=', 'null'), ('WiFi active networks:', ' {}'), ('Cellular active networks:', ' {}')]:
+        if [s for s in remaining if s.startswith(key)] != [key + value]:
+            return False
+    footer = ('Multicast routing supported: ', 'Background firewall chain enabled: ', 'IngressToVpnAddressFiltering: ')
+    return len(remaining) >= 3 and all(s in (p+'true', p+'false') for s,p in zip(remaining[-3:], footer))
+
+
+def http_valid(response, token):
+    # adb shell may remove CR; HTTP/1.x status and exact body both required.
+    header, sep, body = response.partition('\n\n')
+    return bool(sep and re.match(r'^HTTP/1\.[01] 200(?: |$)', header) and body == token)
+
+
+def readiness(report):
+    end = time.monotonic() + 180
+    streak = 0
+    before = counters(adb('shell', 'cat', '/proc/stat'))
+    while time.monotonic() + 5 < end:
+        time.sleep(5)
+        after = counters(adb('shell', 'cat', '/proc/stat'))
+        fraction = busy(before, after)
+        before = after
+        window = adb('shell', 'dumpsys', 'window', 'windows', timeout=10)
+        focus = next((s.strip() for s in window.splitlines() if 'mCurrentFocus=' in s), '')
+        valid_focus = bool(focus and 'null' not in focus and not re.search(r'ANR|not responding|application error', focus, re.I))
+        phone = adb('shell', 'service', 'check', 'phone').strip() == 'Service phone: found'
+        streak = streak + 1 if fraction <= .75 and valid_focus and phone else 0
+        report['readiness'].append({'busyFraction': round(fraction, 4), 'focusValid': valid_focus, 'phoneFound': phone, 'streak': streak})
+        if streak >= 3:
+            return
+    raise RuntimeError('guest readiness deadline')
+
+
+def radio(report):
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable')
+    end = time.monotonic() + 90
+    for _ in range(8):
+        if time.monotonic() + 5 >= end:
+            break
+        row = {}
+        for name in ('wifi', 'data'):
+            try:
+                adb('shell', 'svc', name, 'disable', timeout=5)
+                row[name + 'Command'] = True
+            except (RuntimeError, subprocess.TimeoutExpired):
+                row[name + 'Command'] = False
+        for key in ('airplane_mode_on', 'wifi_on', 'mobile_data'):
+            row[key] = adb('shell', 'settings', 'get', 'global', key, timeout=5).strip()
+        report['radio'].append(row)
+        if row == {'wifiCommand': True, 'dataCommand': True, 'airplane_mode_on': '1', 'wifi_on': '0', 'mobile_data': '0'}:
+            return
+        time.sleep(2)
+    raise RuntimeError('radio readback did not converge')
+
+
+def observe(report, phase):
+    for i in range(2):
+        text = adb('shell', 'dumpsys', 'connectivity', timeout=10)
+        ok = network_empty(text)
+        report['network'].append({'phase': phase, 'sample': i+1, 'emptyFrameworkInventory': ok})
+        if not ok:
+            raise RuntimeError('framework inventory active, incomplete or unsupported')
+        if i == 0:
+            time.sleep(2)
+
+
+def reverse_fixture():
+    token = secrets.token_hex(16)
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            if self.path != '/probe':
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(token)))
+            self.end_headers()
+            self.wfile.write(token.encode('ascii'))
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 8765), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            adb('reverse', 'tcp:8765', 'tcp:8765')
+            # -w is supported by Android toybox nc. A timeout is a failed observation.
+            result = adb('shell', 'toybox', 'nc', '-w', '5', '127.0.0.1', '8765', timeout=12,
+                         data='GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n')
+            if not http_valid(result, token):
+                raise RuntimeError('local ADB reverse fixture mismatch')
+        finally:
+            try: adb('reverse', '--remove', 'tcp:8765')
+            except (RuntimeError, subprocess.TimeoutExpired): pass
+            server.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('report', type=Path)
+    args = parser.parse_args()
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
+        raise SystemExit('Refusing to modify any non-GitHub-hosted CI device')
+    report = {'status': 'FAIL', 'readiness': [], 'radio': [], 'network': [], 'reverseFixture': False,
+              'scope': 'disposable emulator only; no APK, app UID or continuous packet isolation test'}
+    try:
+        readiness(report)
+        radio(report)
+        observe(report, 'before-local-fixture')
+        reverse_fixture()
+        report['reverseFixture'] = True
+        observe(report, 'after-local-fixture')
+        report['status'] = 'PASS'
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        report['failure'] = str(exc)[:240]
+    finally:
+        args.report.write_text(json.dumps(report, indent=2)+'\n')
+    return 0 if report['status'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

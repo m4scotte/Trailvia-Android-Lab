@@ -1,0 +1,42 @@
+name: Public Android emulator diagnostics
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Android API 36 image (run each separately)
+        type: choice
+        options:
+          - default
+          - google_apis
+        default: default
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: public-android-diagnostic
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      LAB_IMAGE: ${{ inputs.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate standalone diagnostic
+        run: |
+          bash -n scripts/run-emulator.sh
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Boot and inspect disposable Android emulator
+        run: bash scripts/run-emulator.sh
+      - name: Upload bounded diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-diagnostic-${{ inputs.image }}
+          path: ${{ runner.temp }}/android-lab-evidence/
+          if-no-files-found: warn
+          retention-days: 7
