@@ -1,5 +1,7 @@
+import subprocess
 import unittest
-from probe import busy, counters, network_empty, http_valid, focus_observation, response_observation
+from unittest.mock import patch
+from probe import busy, counters, network_empty, http_valid, focus_observation, response_observation, guest_http_request, GUEST_REQUEST
 
 EMPTY = '''NetworkProviders for:
 Active default network: none
@@ -71,6 +73,18 @@ class ProbeTest(unittest.TestCase):
         self.assertFalse(result['bodyMatches'])
         self.assertFalse(result['valid'])
         self.assertEqual(result['bodyChars'], 2)
+
+    def test_guest_request_bytes(self):
+        producer, separator, consumer = GUEST_REQUEST.partition(' | ')
+        self.assertEqual(separator, ' | ')
+        self.assertEqual(consumer, 'toybox nc -w 5 -W 5 -q 5 127.0.0.1 8765')
+        result = subprocess.run(['sh', '-c', producer], capture_output=True, check=True, timeout=5)
+        self.assertEqual(result.stdout, b'GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n')
+
+    def test_guest_request_uses_no_host_stdin(self):
+        with patch('probe.adb', return_value='response') as invoke:
+            self.assertEqual(guest_http_request(), 'response')
+            invoke.assert_called_once_with('shell', '-T', '-n', GUEST_REQUEST, timeout=15)
 
     def test_http(self):
         self.assertTrue(http_valid('HTTP/1.0 200 OK\nContent-Length: 3\n\nabc', 'abc'))

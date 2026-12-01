@@ -152,6 +152,16 @@ def response_observation(response, token):
             'bodyMatches': body == token, 'valid': http_valid(response, token)}
 
 
+# Fixed synthetic request; the guest shell generates its own input instead of
+# depending on host-to-shell stdin forwarding or PTY behavior.
+GUEST_REQUEST = (r"printf 'GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n'"
+                 " | toybox nc -w 5 -W 5 -q 5 127.0.0.1 8765")
+
+
+def guest_http_request():
+    return adb('shell', '-T', '-n', GUEST_REQUEST, timeout=15)
+
+
 def reverse_fixture(report):
     token = secrets.token_hex(16)
     seen, matched, written = (threading.Event() for _ in range(3))
@@ -176,9 +186,8 @@ def reverse_fixture(report):
         try:
             adb('reverse', 'tcp:8765', 'tcp:8765')
             evidence['mappingCreated'] = True
-            # -w is supported by Android toybox nc. A timeout is a failed observation.
-            result = adb('shell', 'toybox', 'nc', '-w', '5', '127.0.0.1', '8765', timeout=12,
-                         data='GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n')
+            evidence['clientMode'] = 'guest-generated-no-host-stdin'
+            result = guest_http_request()
             evidence['clientReturned'] = True
             evidence['response'] = response_observation(result, token)
             if not evidence['response']['valid']:
