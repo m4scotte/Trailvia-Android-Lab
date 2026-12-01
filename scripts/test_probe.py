@@ -1,7 +1,8 @@
+import socket
 import subprocess
 import unittest
 from unittest.mock import patch
-from probe import busy, counters, network_empty, http_valid, focus_observation, response_observation, guest_http_request, GUEST_REQUEST
+from probe import busy, counters, network_empty, http_valid, focus_observation, response_observation, guest_http_request, GUEST_REQUEST, mapping_verified, reverse_fixture
 
 EMPTY = '''NetworkProviders for:
 Active default network: none
@@ -85,6 +86,43 @@ class ProbeTest(unittest.TestCase):
         with patch('probe.adb', return_value='response') as invoke:
             self.assertEqual(guest_http_request(), 'response')
             invoke.assert_called_once_with('shell', '-T', '-n', GUEST_REQUEST, timeout=15)
+
+    def test_mapping_readback(self):
+        good = 'emulator-5554 tcp:8765 tcp:8765\n'
+        self.assertTrue(mapping_verified(good))
+        for raw in ('', good + good, good + 'other tcp:8765 tcp:9999\n',
+                    'emulator-5554 tcp:8765 tcp:9999\n', 'tcp:8765 tcp:8765'):
+            self.assertFalse(mapping_verified(raw))
+
+    def test_reverse_fixture_real_loopback(self):
+        def fake_adb(*args):
+            return 'emulator-5554 tcp:8765 tcp:8765\n' if args == ('reverse', '--list') else ''
+        def fake_guest():
+            with socket.create_connection(('127.0.0.1', 8765), timeout=5) as conn:
+                conn.sendall(b'GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n')
+                chunks = []
+                while chunk := conn.recv(4096):
+                    chunks.append(chunk)
+                return b''.join(chunks).decode('ascii').replace('\r', '')
+        report = {}
+        with patch('probe.adb', side_effect=fake_adb), patch('probe.guest_http_request', side_effect=fake_guest):
+            reverse_fixture(report)
+        e = report['reverseEvidence']
+        self.assertTrue(e['hostControlPassed'] and e['mappingReadbackVerified'] and e['response']['valid'])
+        self.assertEqual(e['serverAcceptedSocketsAfterHostControl'], 1)
+        self.assertTrue(e['serverSawGet'] and e['serverWroteBody'])
+
+    def test_reverse_fixture_no_connection(self):
+        def fake_adb(*args):
+            return 'emulator-5554 tcp:8765 tcp:8765\n' if args == ('reverse', '--list') else ''
+        report = {}
+        with patch('probe.adb', side_effect=fake_adb), patch('probe.guest_http_request', return_value=''):
+            with self.assertRaisesRegex(RuntimeError, 'fixture mismatch'):
+                reverse_fixture(report)
+        e = report['reverseEvidence']
+        self.assertTrue(e['hostControlPassed'])
+        self.assertEqual(e['serverAcceptedSocketsAfterHostControl'], 0)
+        self.assertFalse(e['serverSawGet'])
 
     def test_http(self):
         self.assertTrue(http_valid('HTTP/1.0 200 OK\nContent-Length: 3\n\nabc', 'abc'))

@@ -1,5 +1,6 @@
 """Standalone disposable-emulator diagnostic; no application or private data."""
 import argparse
+import http.client
 import http.server
 import json
 import os
@@ -162,30 +163,68 @@ def guest_http_request():
     return adb('shell', '-T', '-n', GUEST_REQUEST, timeout=15)
 
 
+def mapping_verified(raw):
+    rows = [line.split() for line in raw.splitlines() if line.strip()]
+    return sum(len(row) == 3 and row[1:] == ['tcp:8765', 'tcp:8765']
+               for row in rows) == 1 and sum('tcp:8765' in row[1:2] for row in rows) == 1
+
+
+def host_control(port):
+    client = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    try:
+        client.request('GET', '/host-control')
+        response = client.getresponse()
+        return response.status == 200 and response.read(64) == b'host-control-ok'
+    finally:
+        client.close()
+
+
 def reverse_fixture(report):
     token = secrets.token_hex(16)
     seen, matched, written = (threading.Event() for _ in range(3))
-    evidence = {'mappingCreated': False, 'clientReturned': False}
+    accepted = []
+    evidence = {'mappingCreated': False, 'clientReturned': False,
+                'hostControlPassed': False, 'mappingReadbackVerified': False}
     report['reverseEvidence'] = evidence
+    class Server(http.server.ThreadingHTTPServer):
+        def get_request(self):
+            sock, address = super().get_request()
+            accepted.append(True)
+            sock.settimeout(8)
+            return sock, address
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_): pass
         def do_GET(self):
-            seen.set()
-            if self.path != '/probe':
-                self.send_error(404)
-                return
-            matched.set()
+            if self.path == '/host-control':
+                body = b'host-control-ok'
+            else:
+                seen.set()
+                if self.path != '/probe':
+                    self.send_error(404)
+                    return
+                matched.set()
+                body = token.encode('ascii')
             self.send_response(200)
-            self.send_header('Content-Length', str(len(token)))
+            self.send_header('Content-Length', str(len(body)))
             self.end_headers()
-            self.wfile.write(token.encode('ascii'))
-            written.set()
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 8765), Handler) as server:
+            self.wfile.write(body)
+            if self.path == '/probe':
+                written.set()
+    with Server(('127.0.0.1', 8765), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
+        baseline = None
         try:
+            evidence['hostControlPassed'] = host_control(server.server_port)
+            baseline = len(accepted)
+            evidence['hostControlAcceptedSockets'] = baseline
+            if not evidence['hostControlPassed'] or baseline != 1:
+                raise RuntimeError('host loopback control failed')
             adb('reverse', 'tcp:8765', 'tcp:8765')
             evidence['mappingCreated'] = True
+            evidence['mappingReadbackVerified'] = mapping_verified(adb('reverse', '--list'))
+            if not evidence['mappingReadbackVerified']:
+                raise RuntimeError('reverse mapping readback missing or ambiguous')
             evidence['clientMode'] = 'guest-generated-no-host-stdin'
             result = guest_http_request()
             evidence['clientReturned'] = True
@@ -193,10 +232,12 @@ def reverse_fixture(report):
             if not evidence['response']['valid']:
                 raise RuntimeError('local ADB reverse fixture mismatch')
         finally:
-            try: adb('reverse', '--remove', 'tcp:8765')
-            except (RuntimeError, subprocess.TimeoutExpired): pass
+            if evidence['mappingCreated']:
+                try: adb('reverse', '--remove', 'tcp:8765')
+                except (RuntimeError, subprocess.TimeoutExpired): pass
             server.shutdown()
-            evidence.update(serverSawGet=seen.is_set(), serverMatchedPath=matched.is_set(),
+            evidence.update(serverAcceptedSocketsAfterHostControl=None if baseline is None else len(accepted)-baseline,
+                            serverSawGet=seen.is_set(), serverMatchedPath=matched.is_set(),
                             serverWroteBody=written.is_set())
 
 
@@ -216,7 +257,7 @@ def main():
         report['reverseFixture'] = True
         observe(report, 'after-local-fixture')
         report['status'] = 'PASS'
-    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (RuntimeError, ValueError, OSError, http.client.HTTPException, subprocess.TimeoutExpired) as exc:
         report['failure'] = str(exc)[:240]
     finally:
         args.report.write_text(json.dumps(report, indent=2)+'\n')
