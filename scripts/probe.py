@@ -143,32 +143,52 @@ def observe(report, phase):
             time.sleep(2)
 
 
-def reverse_fixture():
+def response_observation(response, token):
+    """Record response shape without publishing the random challenge or raw data."""
+    header, sep, body = response.partition('\n\n')
+    return {'responseChars': len(response), 'headerSeparator': bool(sep),
+            'http200': bool(re.match(r'^HTTP/1\.[01] 200(?: |$)', header)),
+            'bodyChars': len(body), 'expectedBodyChars': len(token),
+            'bodyMatches': body == token, 'valid': http_valid(response, token)}
+
+
+def reverse_fixture(report):
     token = secrets.token_hex(16)
+    seen, matched, written = (threading.Event() for _ in range(3))
+    evidence = {'mappingCreated': False, 'clientReturned': False}
+    report['reverseEvidence'] = evidence
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_): pass
         def do_GET(self):
+            seen.set()
             if self.path != '/probe':
                 self.send_error(404)
                 return
+            matched.set()
             self.send_response(200)
             self.send_header('Content-Length', str(len(token)))
             self.end_headers()
             self.wfile.write(token.encode('ascii'))
+            written.set()
     with http.server.ThreadingHTTPServer(('127.0.0.1', 8765), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             adb('reverse', 'tcp:8765', 'tcp:8765')
+            evidence['mappingCreated'] = True
             # -w is supported by Android toybox nc. A timeout is a failed observation.
             result = adb('shell', 'toybox', 'nc', '-w', '5', '127.0.0.1', '8765', timeout=12,
                          data='GET /probe HTTP/1.0\r\nHost: localhost\r\n\r\n')
-            if not http_valid(result, token):
+            evidence['clientReturned'] = True
+            evidence['response'] = response_observation(result, token)
+            if not evidence['response']['valid']:
                 raise RuntimeError('local ADB reverse fixture mismatch')
         finally:
             try: adb('reverse', '--remove', 'tcp:8765')
             except (RuntimeError, subprocess.TimeoutExpired): pass
             server.shutdown()
+            evidence.update(serverSawGet=seen.is_set(), serverMatchedPath=matched.is_set(),
+                            serverWroteBody=written.is_set())
 
 
 def main():
@@ -183,7 +203,7 @@ def main():
         readiness(report)
         radio(report)
         observe(report, 'before-local-fixture')
-        reverse_fixture()
+        reverse_fixture(report)
         report['reverseFixture'] = True
         observe(report, 'after-local-fixture')
         report['status'] = 'PASS'

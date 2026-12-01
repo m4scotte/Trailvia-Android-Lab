@@ -1,5 +1,5 @@
 import unittest
-from probe import busy, counters, network_empty, http_valid, focus_observation
+from probe import busy, counters, network_empty, http_valid, focus_observation, response_observation
 
 EMPTY = '''NetworkProviders for:
 Active default network: none
@@ -50,6 +50,27 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(result['count'], 8)
         self.assertEqual(len(result['lines']), 4)
         self.assertTrue(all(len(line) <= 240 for line in result['lines']))
+
+    def test_response_observation_valid(self):
+        result = response_observation('HTTP/1.0 200 OK\n\nabc', 'abc')
+        self.assertTrue(result['valid'])
+        self.assertTrue(result['bodyMatches'])
+        self.assertEqual(result['bodyChars'], 3)
+        self.assertNotIn('abc', str(result))
+
+    def test_response_observation_missing(self):
+        result = response_observation('', 'abc')
+        self.assertFalse(result['valid'])
+        self.assertFalse(result['headerSeparator'])
+        self.assertEqual(result['responseChars'], 0)
+
+    def test_response_observation_partial(self):
+        result = response_observation('HTTP/1.0 200 OK\n\nab', 'abc')
+        self.assertTrue(result['http200'])
+        self.assertTrue(result['headerSeparator'])
+        self.assertFalse(result['bodyMatches'])
+        self.assertFalse(result['valid'])
+        self.assertEqual(result['bodyChars'], 2)
 
     def test_http(self):
         self.assertTrue(http_valid('HTTP/1.0 200 OK\nContent-Length: 3\n\nabc', 'abc'))
