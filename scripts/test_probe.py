@@ -1,5 +1,5 @@
 import unittest
-from probe import busy, counters, network_empty, http_valid
+from probe import busy, counters, network_empty, http_valid, focus_observation
 
 EMPTY = '''NetworkProviders for:
 Active default network: none
@@ -34,6 +34,23 @@ class ProbeTest(unittest.TestCase):
     def test_malformed(self):
         for text in [EMPTY+'extra\n', 'Permission Denial\n'+EMPTY, EMPTY.replace('Current Networks:', 'Current Networks:\nCurrent Networks:'), EMPTY.rstrip(), EMPTY.replace('mDefaultNetwork=null', 'mDefaultNetwork=null\n  mDefaultNetwork=1')]:
             self.assertFalse(network_empty(text))
+    def test_focus_observation(self):
+        self.assertTrue(focus_observation('  mCurrentFocus=Window{abc u0 launcher}\n')['valid'])
+        for raw, reason in [('other field', 'missing'), ('mCurrentFocus=null', 'no-window'),
+                            ('mCurrentFocus=', 'no-window'), ('mCurrentFocus=Window{ANR}', 'system-error'),
+                            ('mCurrentFocus=Window{Application Error}', 'system-error'),
+                            ('mCurrentFocus=Window{a}\nmCurrentFocus=Window{b}', 'ambiguous')]:
+            with self.subTest(raw=raw):
+                result = focus_observation(raw)
+                self.assertFalse(result['valid'])
+                self.assertEqual(result['reason'], reason)
+
+    def test_focus_evidence_bounded(self):
+        result = focus_observation('\n'.join('mCurrentFocus=Window{'+'x'*500+'}' for _ in range(8)))
+        self.assertEqual(result['count'], 8)
+        self.assertEqual(len(result['lines']), 4)
+        self.assertTrue(all(len(line) <= 240 for line in result['lines']))
+
     def test_http(self):
         self.assertTrue(http_valid('HTTP/1.0 200 OK\nContent-Length: 3\n\nabc', 'abc'))
         self.assertFalse(http_valid('HTTP/1.0 404 Not Found\n\nabc', 'abc'))

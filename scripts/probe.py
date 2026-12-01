@@ -70,6 +70,23 @@ def http_valid(response, token):
     return bool(sep and re.match(r'^HTTP/1\.[01] 200(?: |$)', header) and body == token)
 
 
+def focus_observation(text):
+    """Require one explicit, non-error focused window; retain bounded evidence."""
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip().startswith('mCurrentFocus=')]
+    result = {'valid': False, 'reason': 'missing', 'lines': [line[:240] for line in lines[:4]],
+              'count': len(lines)}
+    if len(lines) != 1:
+        result['reason'] = 'missing' if not lines else 'ambiguous'
+    elif re.search(r'ANR|not responding|application error', lines[0], re.I):
+        result['reason'] = 'system-error'
+    elif not lines[0].removeprefix('mCurrentFocus=').strip() or 'null' in lines[0]:
+        result['reason'] = 'no-window'
+    else:
+        result.update(valid=True, reason='focused')
+    return result
+
+
 def readiness(report):
     end = time.monotonic() + 180
     streak = 0
@@ -79,12 +96,15 @@ def readiness(report):
         after = counters(adb('shell', 'cat', '/proc/stat'))
         fraction = busy(before, after)
         before = after
-        window = adb('shell', 'dumpsys', 'window', 'windows', timeout=10)
-        focus = next((s.strip() for s in window.splitlines() if 'mCurrentFocus=' in s), '')
-        valid_focus = bool(focus and 'null' not in focus and not re.search(r'ANR|not responding|application error', focus, re.I))
+        window = adb('shell', 'dumpsys', 'window', timeout=10)
+        focus = focus_observation(window)
+        valid_focus = focus['valid']
+        if not report['readiness']:
+            # Compare the previous query, without using it to bypass the gate.
+            report['legacyFocusQuery'] = focus_observation(adb('shell', 'dumpsys', 'window', 'windows', timeout=10))
         phone = adb('shell', 'service', 'check', 'phone').strip() == 'Service phone: found'
         streak = streak + 1 if fraction <= .75 and valid_focus and phone else 0
-        report['readiness'].append({'busyFraction': round(fraction, 4), 'focusValid': valid_focus, 'phoneFound': phone, 'streak': streak})
+        report['readiness'].append({'busyFraction': round(fraction, 4), 'focusValid': valid_focus, 'focus': focus, 'phoneFound': phone, 'streak': streak})
         if streak >= 3:
             return
     raise RuntimeError('guest readiness deadline')
